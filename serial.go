@@ -537,6 +537,10 @@ func serialReadLoop() {
 				if rawFan, ok4 := m["fan"]; ok4 {
 					_ = json.Unmarshal(rawFan, &fanInt)
 				}
+				// baris boot dari firmware: bukti UNO baru reset (WDT/brownout/DTR)
+				if id == "boot" {
+					log.Printf("serial: UNO boot (lamp=%d fan=%d)", lampInt, fanInt)
+				}
 				select {
 				case serialAckCh <- serialAck{id: id, on: onInt == 1, lamp: lampInt == 1, fan: fanInt == 1}:
 				default:

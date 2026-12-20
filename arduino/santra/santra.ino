@@ -15,6 +15,9 @@
 #include "jsonmini.h"
 #include <Wire.h>
 #include <avr/wdt.h>
+#include <EEPROM.h>
+
+#define EE_MAGIC 0xA5 // byte 0 = magic, 1 = lamp, 2 = fan (simpan state relay antar reset)
 
 U8G2_SSD1306_128X64_NONAME_1_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
 
@@ -59,6 +62,16 @@ uint32_t nowEpoch(){
   return 0;
 }
 void syncTime(uint32_t epoch){ softEpoch = epoch; softMillis = millis(); if(hasRTC) rtcSet(epoch); }
+
+// Simpan state relay ke EEPROM — reset (WDT/brownout) tidak lagi mematikan
+// beban diam-diam. EEPROM.update() hanya menulis byte yang beda (~100k
+// siklus/byte), aman untuk toggle harian; magic byte jaga EEPROM kosong
+// (0xFF) tidak terbaca sebagai "semua ON".
+void persistRelay(){
+  EEPROM.update(0, EE_MAGIC);
+  EEPROM.update(1, lampOn ? 1 : 0);
+  EEPROM.update(2, fanOn ? 1 : 0);
+}
 
 void showSplash(){
   u8g2.firstPage();
@@ -144,13 +157,27 @@ void setup() {
   MCUSR = 0;
   wdt_disable();
   Serial.begin(9600);
-  pinMode(7, OUTPUT); digitalWrite(7, HIGH); // relay CH1 active LOW OFF
-  pinMode(8, OUTPUT); digitalWrite(8, HIGH); // relay CH2 active LOW OFF
-  pinMode(13, OUTPUT);
+  // Pulihkan state relay dari EEPROM SEBELUM pin dihidupkan — reset tidak
+  // lagi memaksa relay OFF. EEPROM kosong (magic tak cocok) = OFF semua.
+  if (EEPROM.read(0) == EE_MAGIC) {
+    lampOn = EEPROM.read(1) != 0;
+    fanOn  = EEPROM.read(2) != 0;
+  }
+  pinMode(7, OUTPUT); digitalWrite(7, lampOn ? LOW : HIGH); // relay CH1 active LOW
+  pinMode(8, OUTPUT); digitalWrite(8, fanOn ? LOW : HIGH);  // relay CH2 active LOW
+  pinMode(13, OUTPUT); digitalWrite(13, lampOn ? HIGH : LOW);
+  // Baris boot: biar tiap reset UNO terlihat di log STB (sebelumnya tak
+  // terlihat sama sekali — cuma ketahuan dari pong menyimpang). Field
+  // "ack":"boot" membuat serialReadLoop meneruskannya ke kanal ack.
+  Serial.print(F("{\"ack\":\"boot\",\"on\":1,\"lamp\":"));
+  Serial.print(lampOn ? 1 : 0);
+  Serial.print(F(",\"fan\":"));
+  Serial.print(fanOn ? 1 : 0);
+  Serial.println(F("}"));
   Wire.begin();
   // Batas waktu I2C: bus nyangkut / OLED lepas bikin endTransmission & u8g2
   // nunggu selamanya = bengong total (raw sunyi, DTR & power-cycle tak mempan).
-  // 1200ms WAJIB < WDTO_2S: kalau timeout lebih panjang dari watchdog,
+  // 1200ms WAJIB < WDT: kalau timeout lebih panjang dari watchdog,
   // WDT reset MCU di tengah transfer I2C → slave (OLED/RTC) tetap menahan
   // SDA LOW → boot berikutnya nyangkut lagi = loop reset. Wire harus pulih
   // dan melepas bus DULU, baru WDT jadi lapis terakhir.
@@ -160,14 +187,16 @@ void setup() {
   showSplash();
   delay(1800);
   showLines();
-  // Lapis terakhir: hang apa pun >2s (I2C/OLED/parse) = MCU reset sendiri,
+  // Lapis terakhir: hang apa pun >8s (I2C/OLED/parse) = MCU reset sendiri,
   // UNO balik ke splash lalu terima push relay lagi. Tanpa ini bengong abadi
-  // sampai tombol fisik dicabut.
-  wdt_enable(WDTO_2S);
+  // sampai tombol fisik dicabut. 8s (bukan 2s) supaya satu transfer I2C
+  // nyangkut sesaat tidak langsung me-reset UNO; Wire timeout 1,2s di
+  // atas tetap memulihkan bus jauh sebelum WDT menyentuh.
+  wdt_enable(WDTO_8S);
 }
 
 void loop() {
-  wdt_reset(); // makan watchdog tiap iterasi; hang di bawah = reset 2s
+  wdt_reset(); // makan watchdog tiap iterasi; hang di bawah = reset 8s
   if (clockRestoreAt && (long)(millis() - clockRestoreAt) >= 0) { clockRestoreAt = 0; if(!clockAlwaysMode) showLines(); }
   if(clockAlwaysMode){
     uint32_t ep = nowEpoch();
@@ -220,6 +249,7 @@ void loop() {
       int on = (int)jmInt(js, "\"on\"", 0);
       if (strcmp(id, "lamp") == 0){ lampOn = on; digitalWrite(7, on ? LOW : HIGH); digitalWrite(13, on ? HIGH : LOW); }
       if (strcmp(id, "fan") == 0){ fanOn = on; digitalWrite(8, on ? LOW : HIGH); }
+      persistRelay(); // simpan ke EEPROM biar reset tidak mematikan beban
       // ack: bukti relay fisik sudah digerakkan (STB tunggu ini, tanpa ack = gagal)
       Serial.print(F("{\"ack\":\"")); Serial.print(id); Serial.print(F("\",\"on\":")); Serial.print(on); Serial.println(F("}"));
     } else if (strcmp(cmd, "ping") == 0) {
